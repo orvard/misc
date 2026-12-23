@@ -1,0 +1,154 @@
+Here are practical diagnostic scripts and methods for both #2 (testing for a wider state or non-power-of-2 modulus) and #3 (checking if the ±1 errors correlate with low-byte wraparounds/carry boundaries).
+2. Testing for a Non-16-bit State or Non-Power-of-2 Modulus
+If your oracle is actually using a non-power-of-2 modulus m \neq 2^{16} (e.g., m = 65521 or m = 32768) or a wider state (e.g., 32-bit LCG outputting bits [23:16] or [31:24]), the 16-bit mod 2^16 relation will still occasionally fit short windows by coincidence, leaving telltale clues in the output distribution and differences.
+A. Quick statistical fingerprints
+ * Byte histogram (0x00..0xFF):
+   * If m = 2^{16} and full period, every byte appears almost uniformly.
+   * If m < 2^{16} and the oracle maps y = (X * 256) // m or y = X >> 8, you will see a hard ceiling (never exceeding m >> 8) or slight spikes/gaps at specific values.
+ * Consecutive differences & second-order differences:
+   For any LCG X_{n+1} \equiv a X_n + c \pmod m, consecutive differences satisfy:
+   
+   
+   Even with truncation, if you form 3 \times 3 determinants of consecutive differences:
+   
+   
+   For an untruncated LCG, \gcd(D_0, D_1, \dots) reveals m directly. For a truncated 16-bit LCG scaled up to X_n \approx 256 y_n, D_n is noisy—but if you check whether a 32-bit LCG fits using a quick script, you can spot immediately whether m = 2^16 is too narrow.
+B. Python diagnostic: Estimate m / Check 16-bit vs 32-bit consistency
+import math
+from collections import Counter
+
+
+def diagnose_modulus_and_width(outputs: list[int]) -> None:
+    n = len(outputs)
+    print(f"Length: {n}, min={min(outputs)}, max={max(outputs)}")
+
+    # 1. Range / ceiling check
+    if max(outputs) < 128:
+        print("-> Hint: max < 128 (could be 15-bit modulus m <= 32768 or top bit masked)")
+    elif max(outputs) == 255 and min(outputs) == 0:
+        print("-> Full 0..255 range observed.")
+
+    # 2. Duplicate / short-period check (for small non-full-period LCGs)
+    counts = Counter(outputs)
+    most_common = counts.most_common(5)
+    print("Top 5 byte frequencies:", most_common)
+
+    # 3. Signed circular differences mod 256 (approximates delta_X / 256)
+    def sdiff(a: int, b: int) -> int:
+        d = (b - a) & 0xFF
+        return d - 256 if d >= 128 else d
+
+    diffs = [sdiff(outputs[i], outputs[i + 1]) for i in range(n - 1)]
+    print("Sample circular diffs:", diffs[:12])
+
+    # 4. Rough autocorrelation / ratio check:
+    # For a true LCG mod m, (y_{n+1} - y_n) / (y_n - y_{n-1}) mod m hovers around a.
+    # For a truncated 16-bit LCG with small a, ratios cluster tightly.
+    # For a 32-bit LCG outputting top 8 bits, the lower 24 bits are hidden,
+    # so 16-bit brute-force solutions drift almost immediately.
+    nonzero_pairs = [
+        (diffs[i], diffs[i + 1])
+        for i in range(len(diffs) - 1)
+        if diffs[i] != 0
+    ]
+    if nonzero_pairs:
+        ratios = [b / a for a, b in nonzero_pairs]
+        print(f"Signed diff ratio sample (first 8): {[round(r, 2) for r in ratios[:8]]}")
+
+    # 5. Quick check for simple prime/near-2^16 moduli (e.g. m = 65521, 65519, 32749)
+    # Checks if observed values could come from floor(X * 256 / m) or X >> 8
+    print("\nCandidate non-2^16 checks:")
+    for m_cand in [65536, 65521, 65519, 65497, 32768, 32749]:
+        max_y_shift = (m_cand - 1) >> 8
+        fits = max(outputs) <= max_y_shift
+        print(f"  m={m_cand}: max(X>>8)={max_y_shift} -> fits={fits}")
+
+How to interpret the result:
+ * If your candidate (a, c) reproduces 28 bytes exactly and then drifts by \pm 1 on the next 64 bytes, a 32-bit state is less likely (a random 16-bit LCG would completely desync after 1–2 bytes, not drift by \pm 1 for 64 bytes!).
+ * Drift by \pm 1 across 64 bytes strongly points to either:
+   * A true 16-bit LCG where you hit an aliased (a, c, X_0) or the wrong truncation rounding, OR
+   * A near-2^{16} modulus (like 65521 or 65535) where the carry difference between mod m and mod 2^16 only injects \pm 1 error every time the state wraps around m.
+3. Inspecting Boundary & Carry-Correlation Errors
+This script compares your recovered (a, c, X0) against the full 28 + 64 = 92-byte oracle stream and tells you exactly where the \pm 1 errors happen and whether they correlate with:
+ * Low-byte boundaries (r_n = x_n & 0xFF near 0x00 or 0xFF, which indicates rounding like (x + 128) >> 8 or carry drift), or
+ * 16-bit wraparounds (when a * x + c crosses a multiple of 65536, which indicates a slightly wrong modulus m such as 65521 or 65535).
+MASK = 0xFFFF
+
+
+def analyze_boundary_errors(
+    observed: list[int],
+    a: int,
+    c: int,
+    x0: int,
+    train_len: int = 28,
+) -> None:
+    """
+    Steps (a, c, x0) across the full observed stream (e.g., 28 + 64 bytes)
+    and inspects where errors occur relative to low-byte and 16-bit boundaries.
+    """
+    x = x0
+    errors = []
+    low_byte_at_err = []
+    wrap_count_at_err = []
+    total_wraps = 0
+
+    for i, y_obs in enumerate(observed):
+        y_pred = x >> 8
+        low = x & 0xFF
+        diff = y_obs - y_pred  # +1 means oracle is 1 higher than prediction
+
+        # Handle 0x00 <-> 0xFF wraparound cleanly
+        if diff == 255:
+            diff = -1
+        elif diff == -255:
+            diff = 1
+
+        if diff != 0:
+            errors.append((i, y_obs, y_pred, diff, low, total_wraps))
+            low_byte_at_err.append(low)
+            wrap_count_at_err.append(total_wraps)
+
+        # Compute next state and count 16-bit wraparounds
+        full_next = a * x + c
+        wraps_this_step = full_next >> 16
+        total_wraps += wraps_this_step
+        x = full_next & MASK
+
+    print(f"Total bytes: {len(observed)} (train={train_len}, test={len(observed)-train_len})")
+    print(f"Total mismatches: {len(errors)}")
+
+    if not errors:
+        print("Perfect match across the entire stream!")
+        return
+
+    print("\nFirst 20 mismatches:")
+    print("  idx | obs | pred | diff | low_byte | cum_wraps")
+    print("  ----+-----+------+------+----------+----------")
+    for idx, y_obs, y_pred, diff, low, wraps in errors[:20]:
+        marker = " *" if idx >= train_len else ""
+        print(f"  {idx:3d} | {y_obs:3d} |  {y_pred:3d} | {diff:+4d} |   0x{low:02x}   | {wraps:8d}{marker}")
+
+    # Diagnostic 1: Check if errors cluster near low byte 0x00 or 0xFF
+    near_low_edge = sum(1 for lb in low_byte_at_err if lb <= 16 or lb >= 240)
+    near_mid = sum(1 for lb in low_byte_at_err if 112 <= lb <= 144)
+    print(f"\nLow-byte distribution at errors (total={len(errors)}):")
+    print(f"  Near 0x00/0xFF (<=16 or >=240): {near_low_edge} ({100*near_low_edge/len(errors):.1f}%)")
+    print(f"  Near 0x80 (112..144):           {near_mid} ({100*near_mid/len(errors):.1f}%)")
+
+    # Diagnostic 2: Check error magnitude
+    pm1 = sum(1 for e in errors if abs(e[3]) == 1)
+    print(f"  Off-by-one (|diff| == 1):       {pm1} ({100*pm1/len(errors):.1f}%)")
+
+    # Diagnostic 3: Check signed bias
+    pos = sum(1 for e in errors if e[3] > 0)
+    neg = sum(1 for e in errors if e[3] < 0)
+    print(f"  Sign balance: +{pos} / -{neg}")
+
+
+# Example usage:
+# analyze_boundary_errors(all_92_bytes, a=matched_a, c=matched_c, x0=matched_x0, train_len=28)
+
+How to read the output
+ * Errors cluster at low_byte >= 240 with diff == +1 (or <= 16 with diff == -1): Your oracle is almost certainly using rounding like (x + 128) >> 8 (or adding a small offset before shifting), not plain truncation x >> 8.
+ * Errors are almost exclusively ±1, low_byte is near 0x00/0xFF, and they grow slowly over time: Your recovered (a, c, X_0) is close, or your oracle's modulus m is slightly different from 65536 (e.g., 65521 or 65535).
+ * Errors start strictly after idx = 28 and are completely unrelated to low_byte: You likely hit a spurious (a, c, X_0) alias that overfit the 28-byte training slice, or the oracle reseeded/perturbed the state after byte 28.
